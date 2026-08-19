@@ -1,7 +1,7 @@
 import { Router, type Request } from 'express'
 import { z } from 'zod'
 import { prisma } from '../../lib/prisma'
-import { requireAuth, resolveStaffFromToken } from '../../middleware/auth'
+import { requireAuth } from '../../middleware/auth'
 import { paginate } from '../../lib/paginate'
 import { emitReservationEvent, onReservationEvent } from '../../lib/reservationEvents'
 import { sendReservationConfirmation } from '../../lib/notifications'
@@ -15,6 +15,7 @@ import {
   getFloorState,
   findSeatingConflict,
 } from '../../lib/reservations'
+import { verifyStreamToken } from '../../lib/streamTokens'
 
 const router = Router()
 
@@ -44,23 +45,16 @@ const RESERVATION_INCLUDE = {
 } as const
 
 // ─── GET /cms/reservations/stream ──────────────────────────────────────────────
-// Live board feed via SSE. Registered BEFORE requireAuth — EventSource cannot send
-// an Authorization header, so it authenticates via ?token= (same as the KDS stream).
+// Live board feed via SSE using a short-lived stream token from
+// POST /api/auth/stream-token.
 router.get('/stream', async (req, res, next) => {
   try {
-    const token = (req.query.token as string) || ''
-    if (!token) { res.status(401).json({ error: 'Missing token' }); return }
+    const streamToken = (req.query.streamToken as string) || ''
+    if (!streamToken) { res.status(401).json({ error: 'Missing streamToken' }); return }
 
-    const staff = await resolveStaffFromToken(token)
-    if (!staff) { res.status(401).json({ error: 'Invalid or expired token' }); return }
-
-    let outletId: string | undefined
-    if (staff.role === 'franchise_owner') {
-      outletId = staff.assignedOutletId ?? undefined
-    } else if (req.query.outletId) {
-      outletId = req.query.outletId as string
-    }
-    if (!outletId) { res.status(400).json({ error: 'outletId is required' }); return }
+    const payload = verifyStreamToken(streamToken, 'reservations')
+    const outletId = payload.outletId ?? undefined
+    if (!outletId) { res.status(400).json({ error: 'Invalid stream token outlet scope' }); return }
 
     res.writeHead(200, {
       'Content-Type':      'text/event-stream',

@@ -1,11 +1,12 @@
 import { Router, type Request } from 'express'
 import { z } from 'zod'
 import { prisma } from '../../lib/prisma'
-import { requireAuth, resolveStaffFromToken } from '../../middleware/auth'
+import { requireAuth } from '../../middleware/auth'
 import { paginate } from '../../lib/paginate'
 import { emitOrderEvent, onOrderEvent } from '../../lib/orderEvents'
 import { emitCrmEvent } from '../../lib/crmEvents'
 import { createOrderWithItems, OrderValidationError } from '../../lib/orders'
+import { verifyStreamToken } from '../../lib/streamTokens'
 
 const router = Router()
 
@@ -31,34 +32,20 @@ function deriveOrderStatus(items: { itemStatus: ItemStatus }[]): 'preparing' | '
 }
 
 // ─── GET /cms/orders/stream ───────────────────────────────────────────────────
-// Live KDS feed via Server-Sent Events. Registered BEFORE `requireAuth` because
-// EventSource cannot send an Authorization header (and CMS ↔ API are cross-domain,
-// so cookies don't ride along either) — so it authenticates via a `?token=` query
-// param, validated with the same Supabase + Staff lookup as requireAuth.
+// Live KDS feed via Server-Sent Events using a short-lived stream token from
+// POST /api/auth/stream-token.
 router.get('/stream', async (req, res, next) => {
   try {
-    const token = (req.query.token as string) || ''
-    if (!token) {
-      res.status(401).json({ error: 'Missing token' })
+    const streamToken = (req.query.streamToken as string) || ''
+    if (!streamToken) {
+      res.status(401).json({ error: 'Missing streamToken' })
       return
     }
 
-    const staff = await resolveStaffFromToken(token)
-    if (!staff) {
-      res.status(401).json({ error: 'Invalid or expired token' })
-      return
-    }
-
-    // A stream targets exactly one outlet. franchise_owner is pinned to their outlet;
-    // admin/owner must name one via ?outletId.
-    let outletId: string | undefined
-    if (staff.role === 'franchise_owner') {
-      outletId = staff.assignedOutletId ?? undefined
-    } else if (req.query.outletId) {
-      outletId = req.query.outletId as string
-    }
+    const payload = verifyStreamToken(streamToken, 'orders')
+    const outletId = payload.outletId ?? undefined
     if (!outletId) {
-      res.status(400).json({ error: 'outletId is required' })
+      res.status(400).json({ error: 'Invalid stream token outlet scope' })
       return
     }
 

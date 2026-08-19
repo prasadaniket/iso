@@ -2,13 +2,35 @@ import { Router } from 'express'
 import { requireAuth } from '../../middleware/auth'
 import { prisma } from '../../lib/prisma'
 import crypto from 'crypto'
+import { decryptSecret, encryptSecret } from '../../lib/secretCrypto'
 
 const router = Router()
 router.use(requireAuth)
 
-// Helper to hash vault password/PIN
 function hashPassword(pin: string): string {
-  return crypto.createHash('sha256').update(pin).digest('hex')
+  const salt = crypto.randomBytes(16)
+  const key = crypto.scryptSync(pin, salt, 64)
+  return `s2$${salt.toString('base64')}$${key.toString('base64')}`
+}
+
+function verifyPassword(pin: string, storedHash: string): boolean {
+  if (storedHash.startsWith('s2$')) {
+    const [, saltB64, keyB64] = storedHash.split('$')
+    if (!saltB64 || !keyB64) return false
+    const salt = Buffer.from(saltB64, 'base64')
+    const expected = Buffer.from(keyB64, 'base64')
+    const actual = crypto.scryptSync(pin, salt, expected.length)
+    return crypto.timingSafeEqual(actual, expected)
+  }
+  // legacy fallback for existing hashes
+  return crypto.createHash('sha256').update(pin).digest('hex') === storedHash
+}
+
+function canAccessOutlet(req: any, outletId: string): boolean {
+  if (req.staff?.role === 'franchise_owner') {
+    return req.staff?.assignedOutletId === outletId
+  }
+  return true
 }
 
 // GET /api/cms/vault/documents - List documents & stats
@@ -146,6 +168,19 @@ router.patch('/documents/:id', async (req, res, next) => {
     const { id } = req.params
     const { name, category, tags, expiryDate, isLocked } = req.body
 
+    const existing = await prisma.vaultDocument.findUnique({
+      where: { id },
+      select: { id: true, outletId: true },
+    })
+    if (!existing) {
+      res.status(404).json({ error: 'Document not found' })
+      return
+    }
+    if (!canAccessOutlet(req, existing.outletId)) {
+      res.status(403).json({ error: 'Access denied for this outlet document' })
+      return
+    }
+
     const updateData: any = {}
     if (name !== undefined) updateData.name = name
     if (category !== undefined) updateData.category = category
@@ -154,7 +189,7 @@ router.patch('/documents/:id', async (req, res, next) => {
     if (isLocked !== undefined) updateData.isLocked = Boolean(isLocked)
 
     const doc = await prisma.vaultDocument.update({
-      where: { id },
+      where: { id: existing.id },
       data: updateData,
     })
 
@@ -168,8 +203,20 @@ router.patch('/documents/:id', async (req, res, next) => {
 router.delete('/documents/:id', async (req, res, next) => {
   try {
     const { id } = req.params
-    await prisma.vaultDocument.delete({
+    const existing = await prisma.vaultDocument.findUnique({
       where: { id },
+      select: { id: true, outletId: true },
+    })
+    if (!existing) {
+      res.status(404).json({ error: 'Document not found' })
+      return
+    }
+    if (!canAccessOutlet(req, existing.outletId)) {
+      res.status(403).json({ error: 'Access denied for this outlet document' })
+      return
+    }
+    await prisma.vaultDocument.delete({
+      where: { id: existing.id },
     })
     res.json({ success: true, message: 'Document deleted' })
   } catch (err) {
@@ -304,15 +351,15 @@ router.get('/digilocker/callback', async (req, res, next) => {
     await prisma.vaultSettings.upsert({
       where: { outletId: targetOutletId },
       update: {
-        digiLockerAccessToken: tokenData.access_token,
-        digiLockerRefreshToken: tokenData.refresh_token || null,
+        digiLockerAccessToken: encryptSecret(tokenData.access_token),
+        digiLockerRefreshToken: encryptSecret(tokenData.refresh_token || null),
         digiLockerTokenExpires: tokenExpires,
         digiLockerId: tokenData.digilockerid || tokenData.eaadhaar?.name || null,
       },
       create: {
         outletId: targetOutletId,
-        digiLockerAccessToken: tokenData.access_token,
-        digiLockerRefreshToken: tokenData.refresh_token || null,
+        digiLockerAccessToken: encryptSecret(tokenData.access_token),
+        digiLockerRefreshToken: encryptSecret(tokenData.refresh_token || null),
         digiLockerTokenExpires: tokenExpires,
         digiLockerId: tokenData.digilockerid || tokenData.eaadhaar?.name || null,
       },
@@ -526,6 +573,12 @@ interface OtpRecord {
   targetIdentifier: string
 }
 const otpStore = new Map<string, OtpRecord>()
+
+interface ResetGrant {
+  identifier: string
+  expiresAt: Date
+}
+const resetGrantStore = new Map<string, ResetGrant>()
 
 // POST /api/cms/vault/security/send-otp - Request OTP for Forgot PIN or Change PIN
 router.post('/security/send-otp', async (req, res, next) => {

@@ -1,23 +1,20 @@
 import { Router } from 'express'
-import { resolveStaffFromToken } from '../../middleware/auth'
 import { onCrmEvent } from '../../lib/crmEvents'
+import { verifyStreamToken } from '../../lib/streamTokens'
 
 const router = Router()
 
 // ─── GET /cms/crm/stream ────────────────────────────────────────────────────────
 // Live CRM feed via SSE — powers the auto-updating Customers / Visits / Reviews
-// pages. Authenticates via ?token= because EventSource cannot send an Authorization
-// header (same pattern as the reservations/KDS streams). Franchise owners only
-// receive events for their assigned outlet; admins/owners receive every outlet's.
+// pages. Authenticates via ?streamToken from POST /api/auth/stream-token.
+// Franchise owners only receive events for their assigned outlet; admins/owners
+// receive every outlet's.
 router.get('/stream', async (req, res, next) => {
   try {
-    const token = (req.query.token as string) || ''
-    if (!token) { res.status(401).json({ error: 'Missing token' }); return }
-
-    const staff = await resolveStaffFromToken(token)
-    if (!staff) { res.status(401).json({ error: 'Invalid or expired token' }); return }
-
-    const scopeOutletId = staff.role === 'franchise_owner' ? (staff.assignedOutletId ?? null) : null
+    const streamToken = (req.query.streamToken as string) || ''
+    if (!streamToken) { res.status(401).json({ error: 'Missing streamToken' }); return }
+    const payload = verifyStreamToken(streamToken, 'crm')
+    const scopeOutletId = payload.role === 'franchise_owner' ? (payload.assignedOutletId ?? null) : null
 
     res.writeHead(200, {
       'Content-Type':      'text/event-stream',
